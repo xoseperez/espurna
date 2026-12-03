@@ -9,21 +9,27 @@
 
 #include "BaseEmonSensor.h"
 #include "../libs/fs_math.h"
+#include "../system_time.h"
+
+#include <cmath>
 
 class V9261FSensor : public BaseEmonSensor {
     private:
-        static constexpr uint16_t AddressPowerActive = 0x119;
-        static constexpr uint16_t AddressPowerReactive = 0x11a;
-        static constexpr uint16_t AddressVoltage = 0x11b;
-        static constexpr uint16_t AddressCurrent = 0x11c;
+        static constexpr uint8_t HeadByte = 0xfe;
+        static constexpr uint8_t ReadResponse = 0x11; // Read reply from register bank 1
+        static constexpr uint8_t StatusWords = 1;
+        static constexpr uint8_t MeasurementWords = 4;
+        static constexpr size_t HeaderSize = 3;
+        static constexpr size_t WordSize = 4;
 
-        static constexpr uint8_t ControlDirectionMask = 0b1111;
-        static constexpr uint8_t ControlRead = 0b1;
-        static constexpr uint8_t ControlWrite = 0b10;
+        using Data = std::array<uint8_t, MeasurementWords * WordSize>;
+        using Buffer = std::array<uint8_t, HeaderSize + MeasurementWords * WordSize + 1>;
 
-        static constexpr uint8_t ControlAddressMask = 0b11110000;
-
-        static constexpr uint8_t HeadByte = 0b11111110;
+    protected:
+        using TimeSource = espurna::time::CoreClock;
+        static constexpr auto SyncInterval = TimeSource::duration { V9261F_SYNC_INTERVAL };
+        // Longest gap between valid frames that still counts as continuous data.
+        static constexpr auto FreshInterval = TimeSource::duration { 12000 };
 
     public:
 
@@ -65,7 +71,9 @@ class V9261FSensor : public BaseEmonSensor {
         // Initialization method, must be idempotent
         void begin() override {
             if (!_dirty) return;
+            _size = 0;
             _reading = false;
+            _energy_remainder = 0.0;
             _ready = true;
             _dirty = false;
         }
@@ -79,7 +87,13 @@ class V9261FSensor : public BaseEmonSensor {
         // Loop-like method, call it in your main loop
         void tick() override {
             _read_some();
-            _process();
+        }
+
+        // Report a timeout instead of repeating the last values once the meter goes quiet.
+        void pre() override {
+            _error = _fresh(TimeSource::now())
+                ? SENSOR_ERROR_OK
+                : SENSOR_ERROR_TIMEOUT;
         }
 
         // Type for slot # index
@@ -145,154 +159,115 @@ class V9261FSensor : public BaseEmonSensor {
             return BaseEmonSensor::getRatio(index);
         }
 
+        // Readings are raw counts divided by the ratio, so a higher expected value needs a lower ratio.
+        double ratioFromValue(unsigned char index, double value, double expected) const override {
+            if ((value > 0.0) && (expected > 0.0)) {
+                return getRatio(index) * (value / expected);
+            }
+
+            return getRatio(index);
+        }
+
     protected:
 
         // ---------------------------------------------------------------------
         // Protected
         // ---------------------------------------------------------------------
 
-        // Current approach is to just listen for the incoming data
-        // We never send anything (and usually disable TX on the port)
+        // Listen to the display controller's exchange without transmitting.
         void _read_some() {
-            const auto result = _serial->available();
-            if (result <= 0) {
+            if (!_serial) {
                 return;
             }
 
-            const size_t available = result;
-            if (available >= (_buffer.size() - _size)) {
+            const auto now = TimeSource::now();
+            if (_size && ((now - _last_byte) > SyncInterval)) {
                 _size = 0;
-                return;
             }
 
-            const auto read = _serial->readBytes(
-                _buffer.begin() + _size,
-                std::min(static_cast<size_t>(available), _buffer.size() - _size));
-            if (read < 0) {
-                return;
-            }
+            // Limit this tick to the queued bytes and count only successful reads.
+            for (auto remaining = _serial->available(); remaining > 0; --remaining) {
+                const auto byte = _serial->read();
+                if (byte < 0) {
+                    break;
+                }
 
-            _size += static_cast<size_t>(result);
+                _last_byte = now;
+                // _process() always leaves room for the next byte.
+                _buffer[_size++] = static_cast<uint8_t>(byte);
+                _process();
+            }
         }
 
         void _process() {
-            const auto begin = _buffer.begin();
-            const auto end = begin + _size;
+            while (_size) {
+                const auto begin = _buffer.data();
+                const auto end = begin + _size;
+                const bool header_matches = (_buffer[0] == HeadByte)
+                    && (_size < 2 || _buffer[1] == ReadResponse)
+                    && (_size < HeaderSize || _buffer[2] == StatusWords || _buffer[2] == MeasurementWords);
 
-            switch (_status) {
-            // Every read or write frame starts with specific byte
-            case Status::Idle:
-            {
-                if (!_size) {
-                    break;
-                }
-
-                auto it = std::find(begin, end, HeadByte);
-                if (it == end) {
-                    break;
-                }
-
-                if (it != _buffer.begin()) {
-                    std::copy_backward(it, end, _buffer.begin());
-                }
-
-                _status = Status::ExpectWriteResponse;
-                _timestamp = TimeSource::now();
-                break;
-            }
-
-            // 7.3 - communication protocol
-            // write operation ack from sensor
-            case Status::ExpectWriteResponse:
-            case Status::ExpectReadWriteRequest:
-            case Status::ExpectDataResponse:
-            {
-                const size_t expect = expectedLength(_status);
-                if (_size < expect) {
-                    break;
-                }
-
-                const auto checksum = _checksum(
-                    _buffer.begin(), _buffer.begin() + expect - 1);
-
-                if (_buffer[expect - 1] == checksum) {
-                    if (_status != Status::ExpectDataResponse) {
-                        consumeFirst(expect);
-                        break;
+                if (header_matches) {
+                    if (_size < HeaderSize) {
+                        return;
                     }
-                    _status = Status::Update;
-                    break;
+
+                    const auto words = _buffer[2];
+                    const auto checksum = begin + HeaderSize + words * WordSize;
+                    if (end <= checksum) {
+                        return;
+                    }
+
+                    if (*checksum == _checksum(begin, checksum)) {
+                        if (words == MeasurementWords) {
+                            // The display requests four registers starting at 0x0119.
+                            Data data;
+                            std::copy(begin + HeaderSize, checksum, data.begin());
+                            _decode(data);
+                        }
+
+                        _discard_prefix(checksum + 1);
+                        continue;
+                    }
                 }
 
-                _status = nextStatus(_status);
-                break;
-            }
-
-            case Status::Update:
-            {
-                if (_size < 20) {
-                    break;
-                }
-
-                Data data;
-                std::copy(
-                    _buffer.begin() + 3,
-                    _buffer.begin() + 19,
-                    data.begin());
-                _decode(data);
-
-                consumeFirst(20);
-
-                _status = Status::Idle;
-                break;
-            }
-
-            }
-
-            if ((_status != Status::Idle) && ((TimeSource::now() - _timestamp) > SyncInterval)) {
-                consumeFirst(_size);
-                _status = Status::Idle;
+                // Only look inside a candidate after its header or checksum fails.
+                _discard_prefix(std::find(begin + 1, end, HeadByte));
             }
         }
 
-        using Data = std::array<uint8_t, 16>;
+        void _discard_prefix(const uint8_t* first) {
+            const uint8_t* end = _buffer.data() + _size;
+            std::copy(first, end, _buffer.data());
+            _size = end - first;
+        }
 
-        void _decode(Data data) {
-            // 0x0119
-            _active = (double) (
-                (data[0]) +
-                (data[1] << 8) +
-                (data[2] << 16) +
-                (data[3] << 24)
-            ) / _power_active_ratio;
+        static int32_t _read_word(const uint8_t* data) {
+            const uint32_t word = uint32_t{data[0]}
+                | (uint32_t{data[1]} << 8)
+                | (uint32_t{data[2]} << 16)
+                | (uint32_t{data[3]} << 24);
 
-            // TODO with a known ratio, consider parsing
-            // 0x011a
-            // _reactive = (double) (
-            //     (data[4]) +
-            //     (data[5] <<  8) +
-            //     (data[6] << 16) +
-            //     (data[7] << 24);
+            // Convert the meter's two's-complement word without signed shifts.
+            if (word & 0x80000000u) {
+                return -1 - static_cast<int32_t>(~word);
+            }
 
-            // 0x011b
-            _voltage = (double) (
-                (data[8]) +
-                (data[9] <<  8) +
-                (data[10] << 16) +
-                (data[11] << 24)
-            ) / _voltage_ratio;
+            return static_cast<int32_t>(word);
+        }
 
-            // 0x011c
-            _current = (double) (
-                (data[12]) +
-                (data[13] <<  8) +
-                (data[14] << 16) +
-                (data[15] << 24)
-            ) / _current_ratio;
+        void _decode(const Data& data) {
+            const auto now = TimeSource::now();
+            const auto previous_active = _active;
+            const bool integrate = _fresh(now);
+
+            _active = _read_word(data.data()) / _power_active_ratio;    // 0x0119
+            // 0x011a is reactive power; its calibration is unknown.
+            _voltage = _read_word(data.data() + 8) / _voltage_ratio;      // 0x011b
+            _current = _read_word(data.data() + 12) / _current_ratio;     // 0x011c
 
             // note: discard negative values
             _active = std::max(_active, 0.0);
-            _reactive = std::max(_reactive, 0.0);
             _voltage = std::max(_voltage, 0.0);
             _current = std::max(_current, 0.0);
 
@@ -310,15 +285,28 @@ class V9261FSensor : public BaseEmonSensor {
                 _reactive = 0;
             }
 
-            const auto now = TimeSource::now();
-            if (_reading) {
-                using namespace espurna::sensor;
-                const auto elapsed = std::chrono::duration_cast<espurna::duration::Seconds>(now - _last_reading);
-                _energy[0] += WattSeconds(Watts{_active}, elapsed);
+            // The previous power held until this frame. Keep sub-second and sub-watt
+            // contributions in the remainder; skip intervals after the meter went quiet.
+            if (integrate) {
+                const auto elapsed = (now - _last_reading).count();
+                _energy_remainder += previous_active * static_cast<double>(elapsed) / 1000.0;
+
+                const auto whole = std::floor(_energy_remainder);
+                if (whole >= 1.0) {
+                    using namespace espurna::sensor;
+                    _energy[0] += WattSeconds(static_cast<WattSeconds::Type>(whole));
+                    _energy_remainder -= whole;
+                }
+            } else {
+                _energy_remainder = 0.0;
             }
 
             _reading = true;
             _last_reading = now;
+        }
+
+        bool _fresh(TimeSource::time_point now) const {
+            return _reading && ((now - _last_reading) <= FreshInterval);
         }
 
         static uint8_t _checksum(const uint8_t* begin, const uint8_t* end) {
@@ -332,8 +320,6 @@ class V9261FSensor : public BaseEmonSensor {
 
         // ---------------------------------------------------------------------
 
-        using TimeSource = espurna::time::CoreClock;
-        static constexpr auto SyncInterval = TimeSource::duration { V9261F_SYNC_INTERVAL };
 
         double _active { 0 };
         double _reactive { 0 };
@@ -343,63 +329,11 @@ class V9261FSensor : public BaseEmonSensor {
         double _current { 0 };
 
         double _factor { 0 };
+        double _energy_remainder { 0 };    // Watt-seconds not yet added to _energy
 
         bool _reading { false };
         TimeSource::time_point _last_reading;
-        TimeSource::time_point _timestamp;
-
-        enum class Status {
-            Idle,
-            ExpectWriteResponse,
-            ExpectReadWriteRequest,
-            ExpectDataResponse,
-            Update,
-        };
-
-        static Status nextStatus(Status status) {
-            switch (status) {
-            case Status::Idle:
-                break;
-            case Status::ExpectWriteResponse:
-                return Status::ExpectReadWriteRequest;
-            case Status::ExpectReadWriteRequest:
-                return Status::ExpectDataResponse;
-            case Status::ExpectDataResponse:
-            case Status::Update:
-                break;
-            }
-
-            return Status::Idle;
-        }
-
-        static size_t expectedLength(Status status) {
-            switch (status) {
-            case Status::Idle:
-                break;
-            case Status::ExpectWriteResponse:
-                return 4;
-            case Status::ExpectReadWriteRequest:
-                return 8;
-            case Status::ExpectDataResponse:
-                return 20;
-            case Status::Update:
-                break;
-            }
-
-            return 0;
-        }
-
-        void consumeFirst(size_t size) {
-            std::copy_backward(
-                _buffer.begin() + size,
-                _buffer.begin() + _size,
-                _buffer.begin());
-            _size -= size;
-        }
-
-        Status _status { Status::Idle };
-
-        using Buffer = std::array<uint8_t, 48>;
+        TimeSource::time_point _last_byte;
         Buffer _buffer;
         size_t _size { 0 };
 
