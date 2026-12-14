@@ -28,9 +28,9 @@ function colorToHsvString(color) {
 /**
  * @param {string} string
  */
-function hsvStringToColor(string) {
+export function hsvStringToColor(string) {
     const parts = string.split(",")
-        .map(parseInt);
+        .map((part) => parseInt(part, 10));
 
     return {
         h: parts[0] ?? 0,
